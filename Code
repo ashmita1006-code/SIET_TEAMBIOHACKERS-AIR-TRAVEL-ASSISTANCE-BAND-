@@ -1,0 +1,295 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
+#include <SPI.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+
+#include "MAX30105.h"
+#include "heartRate.h"
+
+// ================= WIFI =================
+#define WIFI_SSID "Galaxy M15 5G 1AFE"
+#define WIFI_PASSWORD "12345678"
+
+// ================= FIREBASE =================
+String firebaseURL = "https://airband-aa384-default-rtdb.asia-southeast1.firebasedatabase.app/device.json";
+
+// ================= DISPLAY =================
+#define TFT_CS   10
+#define TFT_DC   9
+#define TFT_RST  8
+#define TFT_MOSI 11
+#define TFT_SCLK 18
+
+Adafruit_ST7789 tft = Adafruit_ST7789(TFT_CS, TFT_DC, TFT_RST);
+
+// ================= TOUCH =================
+#define TOUCH_INT 7
+#define TOUCH_RST 5
+
+// ================= MPU =================
+Adafruit_MPU6050 mpu;
+float ax, ay, az;
+float totalAcc = 0;
+
+// ================= MAX30102 =================
+MAX30105 particleSensor;
+bool maxAvailable = false;
+
+const byte RATE_SIZE = 8;
+byte rates[RATE_SIZE];
+byte rateSpot = 0;
+long lastBeat = 0;
+float beatsPerMinute;
+int beatAvg = 0;
+
+// ================= FALL DETECTION =================
+bool fallDetected = false;
+unsigned long fallTime = 0;
+
+// ================= VARIABLES =================
+bool screenMode = 0;
+bool screenChanged = true;
+
+unsigned long lastTouchTime = 0;
+unsigned long lastFetchTime = 0;
+unsigned long lastMPUTime = 0;
+
+// Firebase data
+String flight = "--";
+String gate = "--";
+String seat = "--";
+String name = "--";
+
+// Previous values
+String prevFlight = "--";
+String prevGate = "--";
+String prevSeat = "--";
+String prevName = "--";
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+
+  Wire.begin(21, 20);
+
+  // TOUCH
+  pinMode(TOUCH_INT, INPUT_PULLUP);
+  pinMode(TOUCH_RST, OUTPUT);
+  digitalWrite(TOUCH_RST, LOW);
+  delay(10);
+  digitalWrite(TOUCH_RST, HIGH);
+  delay(50);
+
+  // DISPLAY
+  SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
+  tft.init(240, 280);
+  tft.setRotation(0);
+  tft.fillScreen(ST77XX_BLACK);
+
+  // WIFI
+  tft.setCursor(10, 20);
+  tft.setTextColor(ST77XX_WHITE);
+  tft.println("Connecting WiFi...");
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) delay(300);
+
+  // MPU
+  if (!mpu.begin()) Serial.println("MPU FAIL");
+
+  // MAX30102
+  if (particleSensor.begin(Wire, I2C_SPEED_FAST)) {
+    maxAvailable = true;
+    particleSensor.setup();
+    particleSensor.setPulseAmplitudeRed(0x1F);
+  }
+
+  tft.fillScreen(ST77XX_BLACK);
+  tft.setCursor(10, 20);
+  tft.println("READY");
+  delay(1000);
+}
+
+// ================= LOOP =================
+void loop() {
+
+  // TOUCH
+  if (digitalRead(TOUCH_INT) == LOW) {
+    if (millis() - lastTouchTime > 400) {
+      screenMode = !screenMode;
+      lastTouchTime = millis();
+      screenChanged = true;
+    }
+    while (digitalRead(TOUCH_INT) == LOW);
+  }
+
+  // FIREBASE
+  if (millis() - lastFetchTime > 5000) {
+    fetchFirebaseHTTP();
+    lastFetchTime = millis();
+  }
+
+  // MPU + FALL
+  if (millis() - lastMPUTime > 200) {
+    readMPU();
+    detectFall();
+    lastMPUTime = millis();
+    if (screenMode == 1) screenChanged = true;
+  }
+
+  // HEART
+  readHeartRate();
+
+  // DRAW
+  if (screenChanged) {
+    drawScreen();
+    screenChanged = false;
+  }
+
+  delay(20);
+}
+
+// ================= MPU =================
+void readMPU() {
+  sensors_event_t a, g, temp;
+  mpu.getEvent(&a, &g, &temp);
+
+  ax = a.acceleration.x;
+  ay = a.acceleration.y;
+  az = a.acceleration.z;
+
+  totalAcc = sqrt(ax*ax + ay*ay + az*az);
+}
+
+// ================= FALL DETECTION =================
+void detectFall() {
+
+  // sudden spike
+  if (totalAcc > 20) {
+    fallTime = millis();
+  }
+
+  // then drop
+  if (millis() - fallTime < 1000 && totalAcc < 5) {
+    fallDetected = true;
+    screenChanged = true;
+  }
+}
+
+// ================= HEART =================
+void readHeartRate() {
+
+  if (!maxAvailable) return;
+
+  long irValue = particleSensor.getIR();
+
+  if (irValue > 50000) {
+    if (checkForBeat(irValue)) {
+      long delta = millis() - lastBeat;
+      lastBeat = millis();
+
+      beatsPerMinute = 60 / (delta / 1000.0);
+
+      if (beatsPerMinute > 40 && beatsPerMinute < 180) {
+        rates[rateSpot++] = (byte)beatsPerMinute;
+        rateSpot %= RATE_SIZE;
+
+        int sum = 0;
+        for (byte i = 0; i < RATE_SIZE; i++)
+          sum += rates[i];
+
+        beatAvg = sum / RATE_SIZE;
+      }
+    }
+  }
+}
+
+// ================= DISPLAY =================
+void drawScreen() {
+
+  tft.fillScreen(ST77XX_BLACK);
+  tft.setCursor(10, 20);
+
+  if (screenMode == 0) {
+
+    tft.setTextColor(ST77XX_CYAN);
+    tft.println("Flight Details\n");
+
+    tft.setTextColor(ST77XX_WHITE);
+    tft.print("Name: "); tft.println(name);
+    tft.print("Flight: "); tft.println(flight);
+    tft.print("Gate: "); tft.println(gate);
+    tft.print("Seat: "); tft.println(seat);
+  }
+
+  else {
+
+    tft.setTextColor(ST77XX_GREEN);
+    tft.println("Health + Motion\n");
+
+    tft.print("HR: ");
+    if (beatAvg > 0) tft.println(beatAvg);
+    else tft.println("No Finger");
+
+    tft.println("\nMotion:");
+    tft.print("X: "); tft.println(ax);
+    tft.print("Y: "); tft.println(ay);
+    tft.print("Z: "); tft.println(az);
+
+    if (fallDetected) {
+      tft.setTextColor(ST77XX_RED);
+      tft.println("\nFALL DETECTED!");
+    }
+  }
+}
+
+// ================= FIREBASE =================
+void fetchFirebaseHTTP() {
+
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  HTTPClient http;
+  http.begin(firebaseURL);
+
+  int httpCode = http.GET();
+
+  if (httpCode == 200) {
+
+    String payload = http.getString();
+
+    StaticJsonDocument<512> doc;
+    if (!deserializeJson(doc, payload)) {
+
+      String newFlight = doc["Flight Number"];
+      String newGate   = doc["Gate Number"];
+      String newSeat   = doc["Seat Number"];
+      String newName   = doc["Name"];
+
+      if (newFlight != prevFlight ||
+          newGate   != prevGate ||
+          newSeat   != prevSeat ||
+          newName   != prevName) {
+
+        flight = newFlight;
+        gate   = newGate;
+        seat   = newSeat;
+        name   = newName;
+
+        prevFlight = newFlight;
+        prevGate   = newGate;
+        prevSeat   = newSeat;
+        prevName   = newName;
+
+        screenChanged = true;
+      }
+    }
+  }
+
+  http.end();
+}
